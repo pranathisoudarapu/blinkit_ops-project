@@ -1,5 +1,11 @@
 # blinkit_ops-project
 This project focuses on analysing eight weeks of Blinkit order data from Mumbai and Bengaluru to understand delivery delays and identify major operational bottlenecks. It uses Python and MySQL to study delivery compliance, store performance, order categories and weekly trends. The findings are used to identify areas that need improvement and suggest practical solutions to improve the 10-minute delivery target.
+
+# Setup and reproduction
+
+- Python version: Python 3.15.3
+- MySQL version: MySQL 8.0.47 for Win64 on x86_64 (MySQL Community Server - GPL)
+
 ## FILES INCLUDED
 
 | File Name | Purpose |
@@ -10,11 +16,6 @@ This project focuses on analysing eight weeks of Blinkit order data from Mumbai 
 | `schema.sql` | Creates the required database and tables |
 | `queries.sql` | Stores SQL queries used to analyse delivery performance |
 | `analysis.py` | Performs data analysis and identifies delivery bottlenecks |
-
-# Setup and reproduction
-
-- Python version: Python 3.15.3
-- MySQL version: MySQL 8.0.46 for Win64 on x86_64 (MySQL Community Server - GPL)
 
 ### Execution order
 
@@ -797,6 +798,18 @@ ORDER BY order_hour;
 **Query:**
 
 ```
+-- C3
+
+SELECT c.cluster_name,c.city,
+    COUNT(o.order_id) AS orders,
+    ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct,
+    ROUND(AVG(o.delivery_minutes), 2) AS avg_delivery_minutes FROM orders o
+JOIN dark_stores ds
+    ON o.store_id = ds.store_id
+JOIN clusters c
+    ON ds.cluster_id = c.cluster_id
+GROUP BY c.cluster_name, c.city
+ORDER BY compliance_pct ASC;
 
 ```
 
@@ -845,24 +858,26 @@ ORDER BY compliance_pct ASC;
 
 ```
 -- C5
-WITH cell AS (
-    SELECT c.cluster_name, o.day_part, COUNT(*) AS orders,
-           ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct
-    FROM orders o
-    JOIN dark_stores d ON o.store_id = d.store_id
-    JOIN clusters c ON d.cluster_id = c.cluster_id
-    GROUP BY c.cluster_name, o.day_part
-    HAVING COUNT(*) >= 100
-),
-ranked AS (
-    SELECT cluster_name, day_part, orders, compliance_pct,
-           RANK() OVER (ORDER BY compliance_pct ASC) AS rnk
-    FROM cell
-)
-SELECT cluster_name, day_part, orders, compliance_pct, rnk
-FROM ranked
+
+WITH cell_stats AS (
+    SELECT c.cluster_name,o.day_part,
+        COUNT(o.order_id) AS orders,
+        ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct FROM orders o
+JOIN dark_stores ds
+        ON o.store_id = ds.store_id
+JOIN clusters c
+        ON ds.cluster_id = c.cluster_id
+GROUP BY c.cluster_name, o.day_part
+HAVING COUNT(o.order_id) >= 100),
+
+ranked_cells AS (
+    SELECT cluster_name,day_part,orders,compliance_pct,
+        RANK() OVER (ORDER BY compliance_pct ASC) AS rnk FROM cell_stats)
+
+SELECT cluster_name,day_part,orders,compliance_pct,rnk FROM ranked_cells 
 WHERE rnk <= 3
 ORDER BY rnk;
+
 ```
 
 **Output (markdown table):**
@@ -879,22 +894,25 @@ ORDER BY rnk;
 
 ```
 -- C6
+
 WITH cluster_stats AS (
-    SELECT c.city, c.cluster_name, COUNT(*) AS orders,
-           ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct
-    FROM orders o
-    JOIN dark_stores d ON o.store_id = d.store_id
-    JOIN clusters c ON d.cluster_id = c.cluster_id
-    GROUP BY c.city, c.cluster_name
-),
-ranked AS (
-    SELECT city, cluster_name, orders, compliance_pct,
-           RANK() OVER (PARTITION BY city ORDER BY compliance_pct ASC) AS rnk
-    FROM cluster_stats
+    SELECT c.city,c.cluster_name,
+        COUNT(o.order_id) AS orders,
+        ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct FROM orders o
+    JOIN dark_stores ds
+        ON o.store_id = ds.store_id
+    JOIN clusters c
+        ON ds.cluster_id = c.cluster_id
+GROUP BY c.city, c.cluster_name),
+
+ranked_clusters AS (
+    SELECT city,cluster_name,orders,compliance_pct,
+        RANK() OVER (PARTITION BY city ORDER BY compliance_pct ASC) AS rnk FROM cluster_stats
 )
-SELECT city, cluster_name, orders, compliance_pct
-FROM ranked
-WHERE rnk = 1;
+
+SELECT city,cluster_name,orders,compliance_pct FROM ranked_clusters
+WHERE rnk = 1
+ORDER BY city;
 ```
 
 **Output (markdown table):**
@@ -912,16 +930,21 @@ Network-wide compliance is 76.7%. The condition in this query therefore selects 
 
 ```
 -- C7
+
 WITH store_stats AS (
-    SELECT d.store_id, d.store_name, COUNT(*) AS orders,
-           ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct
-    FROM orders o
-    JOIN dark_stores d ON o.store_id = d.store_id
-    GROUP BY d.store_id, d.store_name
-)
-SELECT store_id, store_name, orders, compliance_pct
-FROM store_stats
-WHERE compliance_pct < (SELECT 100.0 * SUM(within_10_min) / COUNT(*) FROM orders) - 20;
+    SELECT ds.store_id,ds.store_name,
+        COUNT(o.order_id) AS orders,
+        ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct FROM orders o
+    JOIN dark_stores ds
+        ON o.store_id = ds.store_id
+GROUP BY ds.store_id, ds.store_name)
+
+SELECT store_id,store_name,orders,compliance_pct FROM store_stats
+WHERE compliance_pct < (
+    SELECT
+        100.0 * SUM(within_10_min) / COUNT(*) FROM orders
+) - 20
+ORDER BY compliance_pct ASC;
 ```
 
 **Output (markdown table):**
@@ -937,11 +960,14 @@ WHERE compliance_pct < (SELECT 100.0 * SUM(within_10_min) / COUNT(*) FROM orders
 
 ```
 -- C8
-SELECT c.city, o.order_week, COUNT(*) AS orders,
-       ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct
-FROM orders o
-JOIN dark_stores d ON o.store_id = d.store_id
-JOIN clusters c ON d.cluster_id = c.cluster_id
+
+SELECT c.city,o.order_week,
+    COUNT(o.order_id) AS orders,
+    ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct FROM orders o
+JOIN dark_stores ds
+    ON o.store_id = ds.store_id
+JOIN clusters c
+    ON ds.cluster_id = c.cluster_id
 GROUP BY c.city, o.order_week
 ORDER BY c.city, o.order_week;
 ```
@@ -973,11 +999,14 @@ ORDER BY c.city, o.order_week;
 
 ```
 -- C9
-SELECT c.cluster_name, o.day_part, COUNT(*) AS late_orders,
-       SUM(o.order_value_inr) AS late_order_value_inr
-FROM orders o
-JOIN dark_stores d ON o.store_id = d.store_id
-JOIN clusters c ON d.cluster_id = c.cluster_id
+
+SELECT c.cluster_name,o.day_part,
+    COUNT(o.order_id) AS late_orders,
+    SUM(o.order_value_inr) AS late_order_value_inr FROM orders o
+JOIN dark_stores ds
+    ON o.store_id = ds.store_id
+JOIN clusters c
+    ON ds.cluster_id = c.cluster_id
 WHERE o.delivery_minutes > 10
 GROUP BY c.cluster_name, o.day_part
 ORDER BY late_orders DESC
@@ -998,7 +1027,10 @@ LIMIT 3;
 
 ```
 -- C9b
-SELECT COUNT(*) AS total_late_orders FROM orders WHERE delivery_minutes > 10;
+
+SELECT
+    COUNT(*) AS total_late_orders FROM orders
+WHERE delivery_minutes > 10;
 ```
 
 **Output (markdown table):**
@@ -1014,13 +1046,15 @@ SELECT COUNT(*) AS total_late_orders FROM orders WHERE delivery_minutes > 10;
 **Query:**
 
 ```
--- C10a
-SELECT COUNT(*) AS total_rows,
-       COUNT(DISTINCT order_id) AS d_order_id,
-       COUNT(DISTINCT store_id) AS d_store_id,
-       COUNT(DISTINCT category_id) AS d_category_id,
-       COUNT(DISTINCT order_hour) AS d_order_hour,
-       COUNT(DISTINCT day_part) AS d_day_part
+-- C10(a)
+
+SELECT
+    COUNT(*) AS total_rows,
+    COUNT(DISTINCT order_id) AS order_id_distinct,
+    COUNT(DISTINCT store_id) AS store_id_distinct,
+    COUNT(DISTINCT category_id) AS category_id_distinct,
+    COUNT(DISTINCT order_hour) AS order_hour_distinct,
+    COUNT(DISTINCT day_part) AS day_part_distinct
 FROM orders;
 ```
 
@@ -1047,8 +1081,10 @@ Among store_id, category_id, order_hour and day_part, day_part has the lowest se
 **Query:**
 
 ```
--- C10b
-CREATE INDEX idx_orders_store_hour ON orders (store_id, order_hour);
+-- C10(b)
+
+CREATE INDEX idx_orders_store_hour
+ON orders (store_id, order_hour);
 SHOW INDEX FROM orders;
 ```
 
@@ -1068,10 +1104,16 @@ SHOW INDEX FROM orders;
 **Query:**
 
 ```
--- C10c
-SELECT * FROM orders WHERE store_id = 5;
-SELECT * FROM orders WHERE store_id = 5 AND order_hour = 19;
-SELECT * FROM orders WHERE order_hour = 19;
+-- C10(c)
+ 
+SELECT * FROM orders
+WHERE store_id = 5;
+
+SELECT * FROM orders
+WHERE store_id = 5 AND order_hour = 19;
+
+SELECT * FROM orders
+WHERE order_hour = 19;
 ```
 
 `idx_orders_store_hour` is on (`store_id`, `order_hour`). A composite index is used from left to right: a filter can use the index efficiently only if it includes the leftmost column, `store_id`, and then continues with `order_hour`.
@@ -1131,18 +1173,36 @@ The results point to in-store picking delays in two groups and a rider-journey d
 **Query:**
 
 ```
--- D1-H2
-SELECT CASE WHEN cat.category_name = 'Fresh Produce'
-            THEN 'Fresh Produce'
-            ELSE 'All other categories' END AS grp,
-       COUNT(*) AS orders,
-       ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct
+-- D1-H2: Fresh Produce vs all other orders
+
+SELECT
+CASE
+WHEN cat.category_name = 'Fresh Produce'
+THEN 'Fresh Produce'
+ELSE 'All other orders'
+END AS order_group,
+
+COUNT(*) AS orders,
+
+ROUND(100.0 * SUM(o.within_10_min) / COUNT(*),1) AS compliance_pct
 FROM orders o
-JOIN dark_stores d ON o.store_id = d.store_id
-JOIN clusters c ON d.cluster_id = c.cluster_id
-JOIN categories cat ON o.category_id = cat.category_id
+JOIN categories cat
+    ON o.category_id = cat.category_id
+JOIN dark_stores ds
+    ON o.store_id = ds.store_id
+JOIN clusters c
+    ON ds.cluster_id = c.cluster_id
+
 WHERE NOT (c.cluster_name = 'Koramangala-HSR' AND o.day_part = 'Afternoon')
-GROUP BY grp;
+
+GROUP BY
+CASE
+WHEN cat.category_name = 'Fresh Produce'
+THEN 'Fresh Produce'
+ELSE 'All other orders'
+END
+ORDER BY order_group;
+
 ```
 
 **Output (Numbers, markdown table):**
@@ -1316,17 +1376,30 @@ Here, **B** represents the compliance percentage for all orders after the three 
 **Query:**
 
 ```
--- D3-B
-SELECT COUNT(*) AS orders,
-       ROUND(100.0 * SUM(o.within_10_min) / COUNT(*), 1) AS compliance_pct
+-- D3-B: Baseline compliance outside three bottleneck patterns
+
+SELECT
+    COUNT(*) AS orders,
+    ROUND(100.0 * SUM(o.within_10_min) / COUNT(*),1) AS compliance_pct
 FROM orders o
-JOIN dark_stores d ON o.store_id = d.store_id
-JOIN clusters c ON d.cluster_id = c.cluster_id
+JOIN dark_stores ds
+    ON o.store_id = ds.store_id
+JOIN clusters c
+    ON ds.cluster_id = c.cluster_id
+
 WHERE NOT (
-      (c.cluster_name = 'Andheri-Bandra West' AND o.day_part = 'Evening')
-   OR (c.cluster_name = 'Whitefield-Marathahalli' AND o.day_part = 'Morning')
-   OR (c.cluster_name = 'Koramangala-HSR' AND o.day_part = 'Afternoon')
+    (c.cluster_name = 'Andheri-Bandra West'
+        AND o.day_part = 'Evening')
+    OR
+    (c.cluster_name = 'Whitefield-Marathahalli'
+        AND o.day_part = 'Morning')
+    OR
+    (c.cluster_name = 'Koramangala-HSR'
+        AND o.day_part = 'Afternoon')
 );
+
+
+
 ```
 
 **Output (markdown table):**
@@ -1352,5 +1425,3 @@ WHERE NOT (
 | 3            | Koramangala-HSR, Afternoon (Bengaluru)       | The delay is inside the store, and it is caused by one category. Fresh Produce orders are on time only 8.5% of the time in this cell, against 59.8% for the whole cell, a gap of 51.4 points. Their mean pick time is 7.52 minutes, against 3.49 minutes for the other orders in the cell. Fresh Produce is not slow in the rest of the network (77.4% against 77.4% in H2), so this is a local problem. The cell has 214 orders and 86 late ones.      | Change how Fresh Produce orders are picked in this cluster between 11:00 and 15:00. For example, assign a dedicated produce picker, or get popular produce items ready before the lunch rush. | Bring the cell up to B = 83.9785%. Expected gain: 214 × (83.9785 − 59.8131) ÷ 100 = 51.71, so about **52** late orders recovered.  | Medium. It is a process change for one category in one cluster and time window, but it still needs a dedicated produce picker during the lunch window. | A picker dedicated to produce could leave the other categories waiting longer at the same hours.          | Re-run C5 and check that this cell's compliance rises from 59.8% towards 84.0%. Re-run Part B task 7 and check that Fresh Produce compliance within the cell rises from 8.5%.  |
 
 The actions are ranked by estimated impact: 220, 91, and 52 recovered late orders. If all three groups reach the benchmark compliance, the combined improvement would be approximately 363 fewer late orders across the eight weeks.
-
-s%3A%2F%2Fgithub.com%2Fmanas71845%2Fblinkit-ops-analysis\&report=manas71845+%28user%29)
